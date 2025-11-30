@@ -11,7 +11,7 @@ Gradio 交互式物体擦除和图像补全界面
 pip install gradio ultralytics opencv-python torch numpy pillow
 """
 
-from annotator.hed import HEDdetector
+from annotator.hed_opencv import HEDDetector
 import gradio as gr
 import torch
 import numpy as np
@@ -47,7 +47,7 @@ print("  ✅ YOLO 加载完成")
 
 # 加载 HED 检测器
 print("  加载 HED 检测器...")
-hed_detector = HEDdetector()
+hed_detector = HEDDetector()
 print("  ✅ HED 加载完成")
 
 print("✅ 所有模型加载完成！\n")
@@ -144,7 +144,7 @@ def detect_all_objects(image, conf_threshold=0.25):
 def inpaint_with_controlnet(image, mask, prompt="high quality, detailed",
                             steps=50, cfg_scale=9.0, seed=42,
                             dilation_size=21, feather_size=41, blur_range=0,
-                            two_stage=False):
+                            two_stage=False, custom_hed=None):
     """
     使用ControlNet HED进行图像修复
 
@@ -159,6 +159,7 @@ def inpaint_with_controlnet(image, mask, prompt="high quality, detailed",
         feather_size: 羽化范围（边缘模糊程度）
         blur_range: 虚化范围（对修复区域周围应用模糊，0=不虚化）
         two_stage: 两阶段补全（先补全HED图，再用完整HED引导补全原图）
+        custom_hed: 自定义HED图（可选），如果提供则直接使用，不自动提取
 
     Returns:
         result: numpy数组 (H, W, 3)，范围 [0, 255]
@@ -177,8 +178,26 @@ def inpaint_with_controlnet(image, mask, prompt="high quality, detailed",
     else:
         img_for_detection = img_uint8
 
-    # 3. 提取HED控制图
-    hed_map = extract_hed(img_for_detection)
+    # 3. 提取或使用自定义HED控制图
+    if custom_hed is not None:
+        print("  使用自定义 HED 图")
+        # 处理自定义 HED 图
+        if custom_hed.ndim == 3:
+            # 如果是 RGB，转为灰度
+            hed_map = cv2.cvtColor(custom_hed, cv2.COLOR_RGB2GRAY)
+        else:
+            hed_map = custom_hed
+
+        # 确保尺寸匹配
+        if hed_map.shape[:2] != image.shape[:2]:
+            hed_map = cv2.resize(hed_map, (image.shape[1], image.shape[0]))
+
+        # 确保是 uint8 类型
+        if hed_map.dtype != np.uint8:
+            hed_map = (hed_map * 255).clip(0, 255).astype(np.uint8)
+    else:
+        print("  自动提取 HED 图")
+        hed_map = extract_hed(img_for_detection)
 
     # 4. 创建羽化mask（膨胀 + 高斯模糊）
     # 4.1 反转mask（0=保留，1=修复）
@@ -205,14 +224,27 @@ def inpaint_with_controlnet(image, mask, prompt="high quality, detailed",
     mask_smooth = 1.0 - (mask_feathered.astype(np.float32) / 255.0)
 
     # 4.5 使用羽化后的mask过滤HED控制图
-    if hed_map.ndim == 2:
-        hed_filtered = (hed_map.astype(np.float32) / 255.0) * mask_smooth
-        hed_filtered = (hed_filtered * 255).astype(np.uint8)
-        hed_control_base = np.stack([hed_filtered] * 3, axis=-1).astype(np.float32) / 255.0
+    # 如果是自定义 HED，用户可能已经处理好了，直接使用
+    if custom_hed is not None:
+        print("  💡 使用完整的自定义 HED（不进行 mask 过滤）")
+        # 直接使用自定义 HED，不进行 mask 过滤
+        if hed_map.ndim == 2:
+            hed_control_base = np.stack([hed_map] * 3, axis=-1).astype(np.float32) / 255.0
+        else:
+            hed_control_base = hed_map.astype(np.float32) / 255.0
+
+        # 用于显示的过滤版本
+        hed_filtered = hed_map
     else:
-        mask_3ch = np.stack([mask_smooth, mask_smooth, mask_smooth], axis=-1)
-        hed_filtered = (hed_map.astype(np.float32) / 255.0) * mask_3ch
-        hed_control_base = (hed_filtered * 255).astype(np.uint8).astype(np.float32) / 255.0
+        # 自动提取的 HED 需要用 mask 过滤
+        if hed_map.ndim == 2:
+            hed_filtered = (hed_map.astype(np.float32) / 255.0) * mask_smooth
+            hed_filtered = (hed_filtered * 255).astype(np.uint8)
+            hed_control_base = np.stack([hed_filtered] * 3, axis=-1).astype(np.float32) / 255.0
+        else:
+            mask_3ch = np.stack([mask_smooth, mask_smooth, mask_smooth], axis=-1)
+            hed_filtered = (hed_map.astype(np.float32) / 255.0) * mask_3ch
+            hed_control_base = (hed_filtered * 255).astype(np.uint8).astype(np.float32) / 255.0
 
     # 4.6 两阶段补全：先补全HED图
     if two_stage:
@@ -494,7 +526,8 @@ def process_click(evt: gr.SelectData):
     return vis_img, None, info
 
 
-def process_inpaint(prompt, steps, cfg_scale, seed, dilation_size, feather_size, blur_range, two_stage):
+def process_inpaint(prompt, steps, cfg_scale, seed, dilation_size, feather_size, blur_range, two_stage,
+                    use_custom_hed, custom_hed_image):
     """处理图像修复"""
     if app_state.resized_image is None:
         return None, None, "请先上传图像"
@@ -504,6 +537,12 @@ def process_inpaint(prompt, steps, cfg_scale, seed, dilation_size, feather_size,
 
     # 反转mask（YOLO: 1=物体，ControlNet: 1=保留，0=修复）
     mask_for_inpaint = 1 - app_state.current_mask
+
+    # 处理自定义 HED 图
+    custom_hed = None
+    if use_custom_hed and custom_hed_image is not None:
+        custom_hed = custom_hed_image
+        print("✨ 使用用户上传的自定义 HED 图")
 
     # 开始修复
     start_time = time.time()
@@ -517,12 +556,15 @@ def process_inpaint(prompt, steps, cfg_scale, seed, dilation_size, feather_size,
         dilation_size=dilation_size,
         feather_size=feather_size,
         blur_range=blur_range,
-        two_stage=two_stage
+        two_stage=two_stage,
+        custom_hed=custom_hed
     )
     elapsed = time.time() - start_time
 
     mode_text = "两阶段补全" if two_stage else "单阶段"
-    info = f"✅ 修复完成！\n耗时: {elapsed:.2f} 秒\n模式: {mode_text}\n步数: {steps}\nCFG: {cfg_scale}\n种子: {seed}\n膨胀: {dilation_size}\n羽化: {feather_size}"
+    hed_source = "自定义HED" if (use_custom_hed and custom_hed_image is not None) else "自动提取"
+
+    info = f"✅ 修复完成！\n耗时: {elapsed:.2f} 秒\n模式: {mode_text}\nHED来源: {hed_source}\n步数: {steps}\nCFG: {cfg_scale}\n种子: {seed}\n膨胀: {dilation_size}\n羽化: {feather_size}"
     if blur_range > 0:
         info += f"\n虚化: {blur_range}"
 
@@ -646,6 +688,28 @@ with gr.Blocks(title="ControlNet 物体擦除与修复") as demo:
                     info="先补全HED图，再用完整HED引导原图（质量更高但耗时约2倍）"
                 )
 
+            gr.Markdown("### 6️⃣ 自定义 HED 控制图（可选）")
+            use_custom_hed = gr.Checkbox(
+                label="使用自定义 HED 图",
+                value=False,
+                info="如果不喜欢自动生成的 HED，可以上传自己的边缘图"
+            )
+            custom_hed_upload = gr.Image(
+                label="上传自定义 HED 图",
+                type="numpy",
+                interactive=True,
+                visible=False
+            )
+
+            gr.Markdown("""
+            **💡 提示**：
+            - 启用后，将**完整使用**您上传的 HED 图（不会被 mask 过滤）
+            - HED 图应该是灰度边缘图（黑底白边）
+            - 图片尺寸会自动调整以匹配原图
+            - 可以用任何边缘检测工具（Canny、HED、XDoG等）生成
+            - 如果想要只在保留区域使用边缘，请在上传前自己用 mask 处理
+            """)
+
             inpaint_btn = gr.Button("🚀 开始修复", variant="primary", size="lg")
             reset_btn = gr.Button("🔄 重置", variant="secondary")
 
@@ -689,10 +753,18 @@ with gr.Blocks(title="ControlNet 物体擦除与修复") as demo:
         outputs=[click_image, output_image, status_text]
     )
 
+    # 切换自定义 HED 选项时，显示/隐藏上传组件
+    use_custom_hed.change(
+        fn=lambda x: gr.update(visible=x),
+        inputs=[use_custom_hed],
+        outputs=[custom_hed_upload]
+    )
+
     # 开始修复
     inpaint_btn.click(
         fn=process_inpaint,
-        inputs=[prompt, steps, cfg_scale, seed, dilation_size, feather_size, blur_range, two_stage],
+        inputs=[prompt, steps, cfg_scale, seed, dilation_size, feather_size, blur_range, two_stage,
+                use_custom_hed, custom_hed_upload],
         outputs=[output_image, control_image, status_text]
     )
 
@@ -724,6 +796,12 @@ with gr.Blocks(title="ControlNet 物体擦除与修复") as demo:
     - ❌ **禁用**：直接用过滤后的 HED 引导原图补全（传统方法）
       - 优点：速度快，适合快速预览
       - 缺点：修复区域可能缺少边缘结构
+    
+    **自定义 HED 控制图（高级）：**
+    - 如果对自动提取的 HED 不满意，可以上传自己的边缘图
+    - 支持任何边缘检测方法：Canny、HED、XDoG、手绘等
+    - 图片会自动调整到合适尺寸
+    - 推荐使用黑底白边的灰度图（更清晰的控制效果）
     
     **工作流程对比：**
     
