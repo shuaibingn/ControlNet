@@ -19,6 +19,7 @@ import cv2
 from ultralytics import YOLO
 from cldm.model import create_model, load_state_dict
 from cldm.ddim_hacked import DDIMSampler
+from soft_mask_utils import create_soft_mask_from_binary  # 新增：用于像素级混合
 from pytorch_lightning import seed_everything
 import time
 
@@ -391,6 +392,15 @@ def inpaint_with_controlnet(image, mask, prompt="high quality, detailed",
     result = x_samples.cpu().numpy()[0]
     result = np.transpose(result, (1, 2, 0))
     result = ((result + 1.0) * 127.5).clip(0, 255).astype(np.uint8)
+
+    # 9.5 🔑 关键步骤：用原图的保留区域覆盖生成结果
+    # 避免保留区域经过 VAE 编码/解码后变糊
+    # mask: 1=保留，0=修复
+    # 使用 soft mask 进行像素级混合，边界平滑过渡
+    pixel_soft_mask = create_soft_mask_from_binary(mask, sigma=5.0, method='linear')
+    pixel_soft_mask_3ch = np.stack([pixel_soft_mask] * 3, axis=-1)
+    # soft_mask: 1=保留原图，0=使用生成
+    result = (image * pixel_soft_mask_3ch + result * (1.0 - pixel_soft_mask_3ch)).astype(np.uint8)
 
     # 10. 可选的虚化处理
     if blur_range > 0:

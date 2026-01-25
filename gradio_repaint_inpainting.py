@@ -167,7 +167,7 @@ def process(input_image, mask_image, prompt, a_prompt, n_prompt, num_samples, im
 
 
 # 创建 Gradio 界面
-block = gr.Blocks().queue()
+block = gr.Blocks()
 with block:
     with gr.Row():
         gr.Markdown("## ControlNet 图像修复 with RePaint 重采样\n"
@@ -231,5 +231,5 @@ with block:
     run_button.click(fn=process, inputs=ips, outputs=[result_gallery])
 
 
-block.launch(server_name='0.0.0.0')
+block.launch(server_name='localhost')
 
